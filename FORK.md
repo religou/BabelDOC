@@ -1,0 +1,42 @@
+# 恒瑞 BabelDOC fork 说明
+
+这个仓库是 [funstory-ai/BabelDOC](https://github.com/funstory-ai/BabelDOC) 的过渡 fork，供 CRF 翻译应用（`religou/CRF-Translator`）使用。上游合并了同样的改动并发布、且 pdf2zh-next 支持该版本后，应用应切回官方版本，这个 fork 随之停用。
+
+## 与上游 v0.7.1 的差异
+
+1. 排版新增两个参数（这部分改动同时作为 PR 提交给上游，默认值与上游行为一致）：
+   - `min_font_scale`：译文字号的最小缩放比例，范围 0.1–1.0，默认 0.1。
+   - `expand_before_shrink`：默认关。打开后，译文放不下原文框时，先保持字号往右、再往下扩框，仍放不下才缩小字号，最小到 `min_font_scale`；到下限还放不下就允许文字超出原文框。
+   - 传参方式：`TranslationConfig(min_font_scale=..., expand_before_shrink=...)`、CLI `--min-font-scale` / `--expand-before-shrink`；未显式传参时读环境变量 `BABELDOC_MIN_FONT_SCALE`、`BABELDOC_EXPAND_BEFORE_SHRINK`。pdf2zh-next 不认识这两个参数，应用通过环境变量启用。
+2. 版本号改为 `0.7.1+hengrui.N`（只改 `pyproject.toml`，代码里的 `__version__` 保持 `0.7.1`，避免影响缓存和离线资源包的版本判断）。每次修改递增 N。
+
+代码分支：`hengrui/0.7.1`（fork 专用，包含版本号和本说明）；`typesetting-expand-before-shrink`（只含功能改动，用于给上游提 PR）。
+
+## 构建 wheel
+
+需要 Rust 1.92 工具链、[uv](https://docs.astral.sh/uv/)，以及能被 `python3` 命令调起的 Python（`rust/p2_bridge/build.rs` 会调用它生成代码）。
+
+本机没有 MSVC 和 Windows SDK，也没有 Docker，所以两个平台都用 zig 交叉编译，宿主工具链用 windows-gnu：
+
+```powershell
+rustup toolchain install 1.92.0-x86_64-pc-windows-gnu --profile minimal
+rustup target add --toolchain 1.92.0-x86_64-pc-windows-gnu x86_64-pc-windows-gnu x86_64-unknown-linux-gnu
+$env:RUSTUP_TOOLCHAIN = "1.92.0-x86_64-pc-windows-gnu"
+
+# freetype-sys 的 bundled 构建需要 zlib.h，借用 libz-sys 自带的 zlib 源码目录
+$zlib = (Get-ChildItem "$env:USERPROFILE\.cargo\registry\src\*\libz-sys-*\src\zlib" -Directory | Select-Object -First 1).FullName
+$env:CFLAGS_x86_64_pc_windows_gnu = "-I$zlib"
+$env:CFLAGS_x86_64_unknown_linux_gnu = "-I$zlib"
+
+# Windows（本机开发用）
+uv run --no-project --with maturin==1.16.0 --with ziglang maturin build --release --locked --zig --target x86_64-pc-windows-gnu --out dist
+
+# Linux（Docker 镜像用，python:3.12-slim-bookworm 的 glibc 是 2.36）
+uv run --no-project --with maturin==1.16.0 --with ziglang maturin build --release --locked --zig --target x86_64-unknown-linux-gnu --compatibility manylinux_2_28 --out dist
+```
+
+有 Docker 的机器也可以按上游 `.github/workflows/build-wheel-matrix.yml` 在 `quay.io/pypa/manylinux_2_28_x86_64` 镜像里构建 Linux wheel；有 MSVC 的机器可以直接 `maturin build --release --locked --out dist` 构建 Windows wheel。
+
+## 发布
+
+在 `religou/BabelDOC` 上新建 Release，tag 为 `v0.7.1+hengrui.N`（与 wheel 版本一致），把 `dist/` 下的 Windows 和 Linux 两个 wheel 作为附件上传。应用的 `pyproject.toml` 直接引用附件的下载地址。
