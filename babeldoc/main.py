@@ -328,6 +328,18 @@ def create_parser():
         help="Override primary font family for translated text. Choices: 'serif' for serif fonts, 'sans-serif' for sans-serif fonts, 'script' for script/italic fonts. If not specified, uses automatic font selection based on original text properties.",
     )
     translation_group.add_argument(
+        "--min-font-scale",
+        type=float,
+        default=None,
+        help="Lower bound (0.1-1.0) for the font scale of translated text during typesetting. Defaults to env BABELDOC_MIN_FONT_SCALE, else 0.1.",
+    )
+    translation_group.add_argument(
+        "--expand-before-shrink",
+        action="store_true",
+        default=None,
+        help="When translated text does not fit its box, grow the box right and then down before shrinking the font; text that still does not fit at --min-font-scale overflows. Defaults to env BABELDOC_EXPAND_BEFORE_SHRINK.",
+    )
+    translation_group.add_argument(
         "--only-include-translated-page",
         action="store_true",
         default=False,
@@ -743,6 +755,8 @@ async def main():
             auto_extract_glossary=args.auto_extract_glossary,
             auto_enable_ocr_workaround=args.auto_enable_ocr_workaround,
             primary_font_family=args.primary_font_family,
+            min_font_scale=args.min_font_scale,
+            expand_before_shrink=args.expand_before_shrink,
             only_include_translated_page=args.only_include_translated_page,
             save_auto_extracted_glossary=args.save_auto_extracted_glossary,
             enable_graphic_element_process=not args.disable_graphic_element_process,

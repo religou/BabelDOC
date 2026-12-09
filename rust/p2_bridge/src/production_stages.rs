@@ -6,7 +6,9 @@ use babeldoc_p2_stages::stages::paragraph_finder_inputs::{
     ParagraphFinderConfig, ParagraphFinderInputs, RandomDebugIdSource,
 };
 use babeldoc_p2_stages::stages::styles_and_formulas_config::StylesAndFormulasConfig;
-use babeldoc_p2_stages::stages::typesetting::Typesetting;
+use babeldoc_p2_stages::stages::typesetting::{
+    FitOptions, Typesetting, DEFAULT_MIN_FONT_SCALE,
+};
 use babeldoc_p2_stages::{StageContext, StageError};
 use pyo3::prelude::*;
 use serde_json::Value;
@@ -253,7 +255,14 @@ pub fn typesetting(
         .and_then(Value::as_str)
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing lang_out"))?;
     let has_progress = bool_field(config, "progress_monitor_present", true);
-    let stage = Typesetting::new(lang, mapper.mapper.clone(), has_progress, styles);
+    let fit = FitOptions {
+        min_font_scale: field(fields, "min_font_scale")
+            .and_then(Value::as_f64)
+            .unwrap_or(DEFAULT_MIN_FONT_SCALE),
+        expand_before_shrink: bool_field(fields, "expand_before_shrink", false),
+    };
+    let stage = Typesetting::new(lang, mapper.mapper.clone(), has_progress, styles)
+        .with_fit_options(fit);
     let mut context = StageContext::new(cancellation, &mut reporter);
     let result = stage.process(document, &mut context);
     finish_stage(&progress, result)?;

@@ -1,5 +1,6 @@
 import enum
 import logging
+import os
 import shutil
 import tempfile
 import threading
@@ -16,6 +17,40 @@ from babeldoc.progress_monitor import ProgressMonitor
 from babeldoc.translator.translator import BaseTranslator
 
 logger = logging.getLogger(__name__)
+
+# Upstream typesetting shrinks text down to 10% of its source size.
+DEFAULT_MIN_FONT_SCALE = 0.1
+MIN_FONT_SCALE_ENV = "BABELDOC_MIN_FONT_SCALE"
+EXPAND_BEFORE_SHRINK_ENV = "BABELDOC_EXPAND_BEFORE_SHRINK"
+
+
+def _resolve_min_font_scale(value: float | None) -> float:
+    source = "min_font_scale"
+    if value is None:
+        raw = os.environ.get(MIN_FONT_SCALE_ENV, "").strip()
+        if not raw:
+            return DEFAULT_MIN_FONT_SCALE
+        source = MIN_FONT_SCALE_ENV
+        try:
+            value = float(raw)
+        except ValueError as e:
+            raise ValueError(f"{source} must be a number, got {raw!r}") from e
+    if not (DEFAULT_MIN_FONT_SCALE <= value <= 1.0):
+        raise ValueError(
+            f"{source} must be between {DEFAULT_MIN_FONT_SCALE} and 1.0, got {value}"
+        )
+    return float(value)
+
+
+def _resolve_expand_before_shrink(value: bool | None) -> bool:
+    if value is not None:
+        return bool(value)
+    raw = os.environ.get(EXPAND_BEFORE_SHRINK_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"{EXPAND_BEFORE_SHRINK_ENV} must be a boolean, got {raw!r}")
 
 
 class WatermarkOutputMode(enum.Enum):
@@ -227,6 +262,8 @@ class TranslationConfig:
         capture_dir: str | Path | None = None,
         deterministic_output: bool = False,
         disable_parser_resource_limits: bool = False,
+        min_font_scale: float | None = None,
+        expand_before_shrink: bool | None = None,
     ):
         if type(disable_parser_resource_limits) is not bool:
             raise TypeError("disable_parser_resource_limits must be a bool")
@@ -390,6 +427,14 @@ class TranslationConfig:
         self.non_formula_line_iou_threshold = non_formula_line_iou_threshold
         self.figure_table_protection_threshold = figure_table_protection_threshold
         self.skip_formula_offset_calculation = skip_formula_offset_calculation
+
+        # Typesetting fit options. When not passed explicitly they fall back to
+        # environment variables, so callers that build TranslationConfig for us
+        # (e.g. pdf2zh_next) can still enable them; unset means upstream behaviour.
+        self.min_font_scale = _resolve_min_font_scale(min_font_scale)
+        self.expand_before_shrink = _resolve_expand_before_shrink(
+            expand_before_shrink
+        )
 
         self.metadata_extra_data = metadata_extra_data
 

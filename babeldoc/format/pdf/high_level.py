@@ -931,7 +931,11 @@ def _rust_stage_configs(config, run_context):
         "config_fields": style_fields,
     }
     typesetting = {
-        "config_fields": {"lang_out": config.lang_out},
+        "config_fields": {
+            "lang_out": config.lang_out,
+            "min_font_scale": config.min_font_scale,
+            "expand_before_shrink": config.expand_before_shrink,
+        },
         "font_source_styles": run_context.font_source_styles,
         "progress_monitor_present": True,
     }

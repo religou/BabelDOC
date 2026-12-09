@@ -1007,11 +1007,31 @@ struct FontTable {
     fonts: HashMap<(Option<i64>, String), SourceFontStyle>,
     xobjects: HashSet<i64>,
 }
+/// Smallest scale the default (legacy) fitting loop tries.
+pub const DEFAULT_MIN_FONT_SCALE: f64 = 0.1;
+/// Controls how a translated paragraph is fitted into its source box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FitOptions {
+    /// Lower bound for the font scale of translated text.
+    pub min_font_scale: f64,
+    /// Grow the box (right, then down) at the starting scale before shrinking
+    /// the font; text that still does not fit at `min_font_scale` overflows.
+    pub expand_before_shrink: bool,
+}
+impl Default for FitOptions {
+    fn default() -> Self {
+        Self {
+            min_font_scale: DEFAULT_MIN_FONT_SCALE,
+            expand_before_shrink: false,
+        }
+    }
+}
 pub struct Typesetting {
     mapper: Arc<FontMapper>,
     is_cjk: bool,
     progress: bool,
     font_source_styles: HashMap<String, SourceFontStyle>,
+    fit: FitOptions,
 }
 impl Typesetting {
     pub fn new(
@@ -1028,7 +1048,20 @@ impl Typesetting {
                 .any(|s| l.contains(s)),
             progress,
             font_source_styles,
+            fit: FitOptions::default(),
         }
+    }
+    pub fn with_fit_options(mut self, fit: FitOptions) -> Self {
+        let min = if fit.min_font_scale.is_finite() {
+            fit.min_font_scale.clamp(DEFAULT_MIN_FONT_SCALE, 1.)
+        } else {
+            DEFAULT_MIN_FONT_SCALE
+        };
+        self.fit = FitOptions {
+            min_font_scale: min,
+            ..fit
+        };
+        self
     }
     fn font_map(&self, page: &Page, v: &View<'_>) -> Result<FontTable, StageError> {
         let read = |f: &Cursor<types::PdfFont>| -> Result<SourceFontStyle, StageError> {
@@ -1366,6 +1399,9 @@ impl Typesetting {
         apply: bool,
         v: &mut View<'_>,
     ) -> Result<f64, StageError> {
+        if self.fit.expand_before_shrink {
+            return self.optimal_expand_first(p, page, index, units, initial, english, apply, v);
+        }
         let Some(b) = p.r#box(v)? else {
             return Ok(initial);
         };
@@ -1373,7 +1409,7 @@ impl Typesetting {
         let mut scale = initial;
         let skip = if self.is_cjk { 1.5 } else { 1.3 };
         let mut expand = 0;
-        while scale >= 0.1 {
+        while scale >= self.fit.min_font_scale {
             if let Ok((placed, fit)) = self.layout(
                 units,
                 &b,
@@ -1382,44 +1418,8 @@ impl Typesetting {
                 p.first_line_indent(v)?.unwrap_or(false),
                 english,
             ) {
-                if fit {
-                    let mut failed = false;
-                    if apply {
-                        p.set_scale(v, Some(scale))?;
-                        p.set_pdf_paragraph_composition(v, vec![])?;
-                        for mut u in placed {
-                            match u.render() {
-                                Ok((cs, curves, forms)) => {
-                                    for c in cs {
-                                        let c = char_value(c, v)?;
-                                        p.push_pdf_paragraph_composition(
-                                            v,
-                                            ir::PdfParagraphCompositionInit {
-                                                pdf_character: Some(c),
-                                                ..Default::default()
-                                            }
-                                            .into_value(),
-                                        )?;
-                                    }
-                                    for c in curves {
-                                        let c = curve_value(c, v)?;
-                                        page.push_pdf_curve(v, c)?
-                                    }
-                                    for f in forms {
-                                        let f = form_value(f, v)?;
-                                        page.push_pdf_form(v, f)?
-                                    }
-                                }
-                                Err(_) => {
-                                    failed = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if !failed {
-                        return Ok(scale);
-                    }
+                if fit && self.commit(p, page, placed, scale, apply, v)? {
+                    return Ok(scale);
                 }
             }
             if p.debug_id(v)?.as_deref().unwrap_or_default().is_empty() {
@@ -1464,8 +1464,136 @@ impl Typesetting {
         if english {
             self.optimal(p, page, index, units, initial, false, apply, v)
         } else {
-            Ok(0.1)
+            Ok(self.fit.min_font_scale)
         }
+    }
+    /// Writes laid-out units into the paragraph when `apply` is set.
+    /// Returns `false` if a unit failed to render.
+    fn commit(
+        &self,
+        p: &P,
+        page: &Page,
+        placed: Vec<TypesettingUnit>,
+        scale: f64,
+        apply: bool,
+        v: &mut View<'_>,
+    ) -> Result<bool, StageError> {
+        if !apply {
+            return Ok(true);
+        }
+        p.set_scale(v, Some(scale))?;
+        p.set_pdf_paragraph_composition(v, vec![])?;
+        for mut u in placed {
+            match u.render() {
+                Ok((cs, curves, forms)) => {
+                    for c in cs {
+                        let c = char_value(c, v)?;
+                        p.push_pdf_paragraph_composition(
+                            v,
+                            ir::PdfParagraphCompositionInit {
+                                pdf_character: Some(c),
+                                ..Default::default()
+                            }
+                            .into_value(),
+                        )?;
+                    }
+                    for c in curves {
+                        let c = curve_value(c, v)?;
+                        page.push_pdf_curve(v, c)?
+                    }
+                    for f in forms {
+                        let f = form_value(f, v)?;
+                        page.push_pdf_form(v, f)?
+                    }
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+    /// Fitting order used when `expand_before_shrink` is enabled:
+    /// 1. starting scale in the source box;
+    /// 2. same scale, box grown right up to the next obstacle;
+    /// 3. same scale, box also grown down up to the next obstacle;
+    /// 4. shrink in 0.05 steps down to `min_font_scale` in the grown box;
+    /// 5. if word-preserving wrapping never fits, repeat with character wrapping;
+    /// 6. otherwise place the text at `min_font_scale` and let it overflow.
+    fn optimal_expand_first(
+        &self,
+        p: &P,
+        page: &Page,
+        index: usize,
+        units: &mut [TypesettingUnit],
+        initial: f64,
+        english: bool,
+        apply: bool,
+        v: &mut View<'_>,
+    ) -> Result<f64, StageError> {
+        let Some(b) = p.r#box(v)? else {
+            return Ok(initial);
+        };
+        let mut b = read_box(b, v)?;
+        let min = self.fit.min_font_scale;
+        let start = if initial.is_finite() {
+            initial.clamp(min, 1.)
+        } else {
+            1.
+        };
+        let skip = if self.is_cjk { 1.5 } else { 1.3 };
+        let indent = p.first_line_indent(v)?.unwrap_or(false);
+        let retryable = !p.debug_id(v)?.as_deref().unwrap_or_default().is_empty();
+        let mut scale = start;
+        // 0 = source box, 1 = grown right, 2 = grown right and down.
+        let mut stage = 0;
+        loop {
+            if let Ok((placed, fit)) = self.layout(units, &b, scale, skip, indent, english) {
+                if fit && self.commit(p, page, placed, scale, apply, v)? {
+                    return Ok(scale);
+                }
+            }
+            if !retryable {
+                return Ok(scale);
+            }
+            let mut grown = false;
+            while stage < 2 && !grown {
+                let bottom = stage == 1;
+                stage += 1;
+                if let Ok(limit) = self.conflict(&b, page, index, bottom, v) {
+                    if bottom {
+                        let y = limit + 2.;
+                        if y < b.y.unwrap_or_default() {
+                            b.y = Some(y);
+                            grown = true
+                        }
+                    } else {
+                        let x = limit - 5.;
+                        if x > b.x2.unwrap_or_default() {
+                            b.x2 = Some(x);
+                            grown = true
+                        }
+                    }
+                }
+            }
+            if grown {
+                if apply {
+                    p.set_box(v, Some(box_field(b.clone())))?
+                }
+                continue;
+            }
+            if scale <= min {
+                break;
+            }
+            scale = (scale - 0.05).max(min);
+        }
+        if english {
+            return self.optimal_expand_first(p, page, index, units, initial, false, apply, v);
+        }
+        if let Ok((placed, _)) = self.layout(units, &b, min, skip, indent, false) {
+            if !placed.is_empty() && self.commit(p, page, placed, min, apply, v)? {
+                return Ok(min);
+            }
+        }
+        Ok(min)
     }
     fn render_paragraph(
         &self,
