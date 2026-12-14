@@ -1052,6 +1052,12 @@ pub struct Typesetting {
 const MAX_LIFT_EM: f64 = 0.3;
 /// Lines and rectangles narrower or flatter than this only act as one edge.
 const MIN_EDGE_SPAN: f64 = 1.;
+/// Adjacent style runs whose font sizes differ by at least this fraction of
+/// the larger size start on a new line (see `style_breaks`).
+const MIN_SIZE_STEP: f64 = 0.15;
+/// Non-space characters each run needs before a size change forces a break,
+/// so superscripts and footnote marks stay inline.
+const MIN_RUN_CHARS: usize = 2;
 impl Typesetting {
     pub fn new(
         lang: &str,
@@ -1235,10 +1241,11 @@ impl Typesetting {
         first_line_indent: bool,
         english: bool,
     ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
-        let r = self.layout_lines(units, b, scale, line_skip, first_line_indent, english)?;
+        let r = self.layout_lines(units, b, scale, line_skip, first_line_indent, english, &[])?;
         Ok((r.placed, r.fit))
     }
     /// `layout` plus the number of lines used and the scaled dominant font size.
+    /// `breaks[i]` forces unit `i` to start a new line (missing entries: no).
     fn layout_lines(
         &self,
         units: &mut [TypesettingUnit],
@@ -1247,6 +1254,7 @@ impl Typesetting {
         line_skip: f64,
         first_line_indent: bool,
         english: bool,
+        breaks: &[bool],
     ) -> Result<Placement, StageError> {
         let mut sizes = Vec::new();
         for u in units.iter() {
@@ -1332,10 +1340,13 @@ impl Typesetting {
             } else {
                 0.
             };
-            if !units[i].is_hung_punctuation()
-                && (x + w > right
-                    || (english && x + w + before > right)
-                    || (units[i].is_cannot_appear_in_line_end_punctuation() && x + w * 2. > right))
+            let forced = x > bx && breaks.get(i).copied().unwrap_or(false);
+            if forced
+                || (!units[i].is_hung_punctuation()
+                    && (x + w > right
+                        || (english && x + w + before > right)
+                        || (units[i].is_cannot_appear_in_line_end_punctuation()
+                            && x + w * 2. > right)))
             {
                 x = bx;
                 if line_heights.is_empty() {
@@ -1493,6 +1504,52 @@ impl Typesetting {
         }
         Ok(limit)
     }
+    /// Where a translated paragraph should start a new line because the
+    /// source font size steps there, e.g. a 24pt title and an 18pt subtitle
+    /// that paragraph detection merged into one paragraph. The source line
+    /// break is gone by now, but rich-text translation keeps each run's size.
+    ///
+    /// A run is a stretch of units with the same font size (formulas and
+    /// spaces join the run they sit in). A break goes before a run when its
+    /// size differs from the previous run's by `MIN_SIZE_STEP` or more and
+    /// both runs have `MIN_RUN_CHARS` non-space characters. Nothing breaks
+    /// when the source box is too short to have held two lines.
+    fn style_breaks(units: &mut [TypesettingUnit], b: &Box) -> Result<Vec<bool>, StageError> {
+        let mut breaks = vec![false; units.len()];
+        let size = |u: &TypesettingUnit| {
+            u.font_size.or_else(|| {
+                u.character
+                    .as_ref()
+                    .and_then(|c| c.pdf_style.as_deref())
+                    .and_then(|s| s.font_size)
+            })
+        };
+        // (first unit index, font size, non-space characters)
+        let mut runs: Vec<(usize, f64, usize)> = vec![];
+        for i in 0..units.len() {
+            let Some(s) = size(&units[i]).filter(|s| *s > 0.) else {
+                continue;
+            };
+            let space = units[i].is_space();
+            match runs.last_mut() {
+                Some(run) if (run.1 - s).abs() < 1e-6 => run.2 += usize::from(!space),
+                _ => runs.push((i, s, usize::from(!space))),
+            }
+        }
+        let largest = runs.iter().map(|r| r.1).fold(0., f64::max);
+        let (_, y, _, y2) = box_coordinates(b)?;
+        if largest <= 0. || y2 - y < largest * 1.5 {
+            return Ok(breaks);
+        }
+        for pair in runs.windows(2) {
+            let (a, c) = (pair[0], pair[1]);
+            let step = (a.1 - c.1).abs() / a.1.max(c.1);
+            if step >= MIN_SIZE_STEP && a.2 >= MIN_RUN_CHARS && c.2 >= MIN_RUN_CHARS {
+                breaks[c.0] = true
+            }
+        }
+        Ok(breaks)
+    }
     /// `layout`, except that a single-line result is laid out again raised by
     /// `lift_em` of its font size (see `Typesetting::lift_em`). Without it,
     /// text kept at full size sits below the source baseline and crosses a
@@ -1505,8 +1562,10 @@ impl Typesetting {
         line_skip: f64,
         first_line_indent: bool,
         english: bool,
+        breaks: &[bool],
     ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
-        let r = self.layout_lines(units, b, scale, line_skip, first_line_indent, english)?;
+        let r =
+            self.layout_lines(units, b, scale, line_skip, first_line_indent, english, breaks)?;
         let lift = self.lift_em * r.font_size;
         if r.lines != 1 || r.placed.is_empty() || !(lift > 0.) {
             return Ok((r.placed, r.fit));
@@ -1514,8 +1573,15 @@ impl Typesetting {
         let mut raised = b.clone();
         raised.y = raised.y.map(|y| y + lift);
         raised.y2 = raised.y2.map(|y| y + lift);
-        let lifted =
-            self.layout_lines(units, &raised, scale, line_skip, first_line_indent, english)?;
+        let lifted = self.layout_lines(
+            units,
+            &raised,
+            scale,
+            line_skip,
+            first_line_indent,
+            english,
+            breaks,
+        )?;
         if lifted.lines == 1 {
             Ok((lifted.placed, lifted.fit))
         } else {
@@ -1654,7 +1720,8 @@ impl Typesetting {
     /// 5. if word-preserving wrapping never fits, repeat with character wrapping;
     /// 6. otherwise place the text at `min_font_scale` and let it overflow.
     ///
-    /// Every attempt goes through `place`, which raises single-line results.
+    /// Every attempt goes through `place`, which raises single-line results,
+    /// and starts a new line where the source font size steps (`style_breaks`).
     fn optimal_expand_first(
         &self,
         p: &P,
@@ -1670,6 +1737,7 @@ impl Typesetting {
             return Ok(initial);
         };
         let mut b = read_box(b, v)?;
+        let breaks = Self::style_breaks(units, &b)?;
         let min = self.fit.min_font_scale;
         let start = if initial.is_finite() {
             initial.clamp(min, 1.)
@@ -1683,7 +1751,9 @@ impl Typesetting {
         // 0 = source box, 1 = grown right, 2 = grown right and down.
         let mut stage = 0;
         loop {
-            if let Ok((placed, fit)) = self.place(units, &b, scale, skip, indent, english) {
+            if let Ok((placed, fit)) =
+                self.place(units, &b, scale, skip, indent, english, &breaks)
+            {
                 if fit && self.commit(p, page, placed, scale, apply, v)? {
                     return Ok(scale);
                 }
@@ -1732,7 +1802,7 @@ impl Typesetting {
         if english {
             return self.optimal_expand_first(p, page, index, units, initial, false, apply, v);
         }
-        if let Ok((placed, _)) = self.place(units, &b, min, skip, indent, false) {
+        if let Ok((placed, _)) = self.place(units, &b, min, skip, indent, false, &breaks) {
             if !placed.is_empty() && self.commit(p, page, placed, min, apply, v)? {
                 return Ok(min);
             }
