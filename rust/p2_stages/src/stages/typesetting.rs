@@ -1018,6 +1018,14 @@ pub struct FitOptions {
     /// the font; text that still does not fit at `min_font_scale` overflows.
     pub expand_before_shrink: bool,
 }
+/// Result of laying out a paragraph's units in a box.
+struct Placement {
+    placed: Vec<TypesettingUnit>,
+    fit: bool,
+    lines: usize,
+    /// Dominant font size of the units, already multiplied by the scale.
+    font_size: f64,
+}
 impl Default for FitOptions {
     fn default() -> Self {
         Self {
@@ -1032,7 +1040,18 @@ pub struct Typesetting {
     progress: bool,
     font_source_styles: HashMap<String, SourceFontStyle>,
     fit: FitOptions,
+    /// Base font descender depth in em. With `expand_before_shrink`, a
+    /// single-line result is raised by this much of its font size. A source
+    /// box starts at the source font's descender, but generated glyphs are
+    /// drawn with their baseline on the box bottom; the base (Latin) font's
+    /// descender approximates the source font's, so the lift puts the
+    /// baseline back near the source baseline.
+    lift_em: f64,
 }
+/// Largest single-line lift, in em, accepted from font metrics.
+const MAX_LIFT_EM: f64 = 0.3;
+/// Lines and rectangles narrower or flatter than this only act as one edge.
+const MIN_EDGE_SPAN: f64 = 1.;
 impl Typesetting {
     pub fn new(
         lang: &str,
@@ -1041,7 +1060,14 @@ impl Typesetting {
         font_source_styles: HashMap<String, SourceFontStyle>,
     ) -> Self {
         let l = lang.to_uppercase();
+        let lift_em = mapper
+            .base_font()
+            .descender_em()
+            .filter(|d| d.is_finite())
+            .unwrap_or_default()
+            .clamp(0., MAX_LIFT_EM);
         Self {
+            lift_em,
             mapper,
             is_cjk: ["ZH", "JA", "JP", "KR", "CN", "HK", "TW"]
                 .iter()
@@ -1209,6 +1235,19 @@ impl Typesetting {
         first_line_indent: bool,
         english: bool,
     ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
+        let r = self.layout_lines(units, b, scale, line_skip, first_line_indent, english)?;
+        Ok((r.placed, r.fit))
+    }
+    /// `layout` plus the number of lines used and the scaled dominant font size.
+    fn layout_lines(
+        &self,
+        units: &mut [TypesettingUnit],
+        b: &Box,
+        scale: f64,
+        line_skip: f64,
+        first_line_indent: bool,
+        english: bool,
+    ) -> Result<Placement, StageError> {
         let mut sizes = Vec::new();
         for u in units.iter() {
             if let Some(s) = u.font_size.filter(|x| *x != 0.0) {
@@ -1251,6 +1290,7 @@ impl Typesetting {
         line_heights.clear();
         let mut out: Vec<TypesettingUnit> = Vec::new();
         let mut fit = true;
+        let mut lines = 1usize;
         if first_line_indent {
             x += space * 4.
         }
@@ -1299,8 +1339,14 @@ impl Typesetting {
             {
                 x = bx;
                 if line_heights.is_empty() {
-                    return Ok((vec![], false));
+                    return Ok(Placement {
+                        placed: vec![],
+                        fit: false,
+                        lines,
+                        font_size: dominant * scale,
+                    });
                 }
+                lines += 1;
                 let maxh = line_heights
                     .iter()
                     .copied()
@@ -1332,7 +1378,12 @@ impl Typesetting {
             }
             out.push(relocated);
         }
-        Ok((out, fit))
+        Ok(Placement {
+            placed: out,
+            fit,
+            lines,
+            font_size: dominant * scale,
+        })
     }
     fn conflict(
         &self,
@@ -1387,6 +1438,89 @@ impl Typesetting {
             }
         }
         Ok(limit)
+    }
+    /// Nearest edge of a page line or rectangle (table borders, frames) that
+    /// the box would grow into. `conflict` only sees text and figures.
+    /// With `bottom`, returns the highest horizontal edge below the box top;
+    /// otherwise the leftmost vertical edge right of the box start. Only
+    /// shapes overlapping the box on the other axis count. A shape thinner
+    /// than `MIN_EDGE_SPAN` on one axis contributes only its long edges.
+    fn line_limit(
+        &self,
+        b: &Box,
+        page: &Page,
+        bottom: bool,
+        v: &View<'_>,
+    ) -> Result<Option<f64>, StageError> {
+        let (cx, cy, cx2, cy2) = box_coordinates(b)?;
+        let mut shapes = vec![];
+        for c in page.pdf_curve_iter(v)? {
+            if let Some(s) = c?.r#box(v)? {
+                shapes.push(read_box(s, v)?)
+            }
+        }
+        for r in page.pdf_rectangle_iter(v)? {
+            let r = r?;
+            if r.debug_info(v)?.unwrap_or(false) {
+                continue;
+            }
+            if let Some(s) = r.r#box(v)? {
+                shapes.push(read_box(s, v)?)
+            }
+        }
+        let mut limit: Option<f64> = None;
+        for s in shapes {
+            let (x, y, x2, y2) = box_coordinates(&s)?;
+            if bottom {
+                if x2 - x < MIN_EDGE_SPAN || x >= cx2 || x2 <= cx {
+                    continue;
+                }
+                for e in [y, y2] {
+                    if e < cy2 - 0.5 {
+                        limit = Some(limit.map_or(e, |l| l.max(e)))
+                    }
+                }
+            } else {
+                if y2 - y < MIN_EDGE_SPAN || y >= cy2 || y2 <= cy {
+                    continue;
+                }
+                for e in [x, x2] {
+                    if e > cx + 0.5 {
+                        limit = Some(limit.map_or(e, |l| l.min(e)))
+                    }
+                }
+            }
+        }
+        Ok(limit)
+    }
+    /// `layout`, except that a single-line result is laid out again raised by
+    /// `lift_em` of its font size (see `Typesetting::lift_em`). Without it,
+    /// text kept at full size sits below the source baseline and crosses a
+    /// border drawn just under the source text.
+    fn place(
+        &self,
+        units: &mut [TypesettingUnit],
+        b: &Box,
+        scale: f64,
+        line_skip: f64,
+        first_line_indent: bool,
+        english: bool,
+    ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
+        let r = self.layout_lines(units, b, scale, line_skip, first_line_indent, english)?;
+        let lift = self.lift_em * r.font_size;
+        if r.lines != 1 || r.placed.is_empty() || !(lift > 0.) {
+            return Ok((r.placed, r.fit));
+        }
+        let mut raised = b.clone();
+        raised.y = raised.y.map(|y| y + lift);
+        raised.y2 = raised.y2.map(|y| y + lift);
+        let lifted =
+            self.layout_lines(units, &raised, scale, line_skip, first_line_indent, english)?;
+        if lifted.lines == 1 {
+            Ok((lifted.placed, lifted.fit))
+        } else {
+            Ok((r.placed, r.fit))
+        }
     }
     fn optimal(
         &self,
@@ -1513,11 +1647,14 @@ impl Typesetting {
     }
     /// Fitting order used when `expand_before_shrink` is enabled:
     /// 1. starting scale in the source box;
-    /// 2. same scale, box grown right up to the next obstacle;
+    /// 2. same scale, box grown right up to the next obstacle (text, figures,
+    ///    page lines and rectangles such as table borders);
     /// 3. same scale, box also grown down up to the next obstacle;
     /// 4. shrink in 0.05 steps down to `min_font_scale` in the grown box;
     /// 5. if word-preserving wrapping never fits, repeat with character wrapping;
     /// 6. otherwise place the text at `min_font_scale` and let it overflow.
+    ///
+    /// Every attempt goes through `place`, which raises single-line results.
     fn optimal_expand_first(
         &self,
         p: &P,
@@ -1546,7 +1683,7 @@ impl Typesetting {
         // 0 = source box, 1 = grown right, 2 = grown right and down.
         let mut stage = 0;
         loop {
-            if let Ok((placed, fit)) = self.layout(units, &b, scale, skip, indent, english) {
+            if let Ok((placed, fit)) = self.place(units, &b, scale, skip, indent, english) {
                 if fit && self.commit(p, page, placed, scale, apply, v)? {
                     return Ok(scale);
                 }
@@ -1559,6 +1696,13 @@ impl Typesetting {
                 let bottom = stage == 1;
                 stage += 1;
                 if let Ok(limit) = self.conflict(&b, page, index, bottom, v) {
+                    // Table borders and frames stop growth like text does.
+                    let lines = self.line_limit(&b, page, bottom, v)?;
+                    let limit = match (bottom, lines) {
+                        (true, Some(l)) => limit.max(l),
+                        (false, Some(l)) => limit.min(l),
+                        (_, None) => limit,
+                    };
                     if bottom {
                         let y = limit + 2.;
                         if y < b.y.unwrap_or_default() {
@@ -1588,7 +1732,7 @@ impl Typesetting {
         if english {
             return self.optimal_expand_first(p, page, index, units, initial, false, apply, v);
         }
-        if let Ok((placed, _)) = self.layout(units, &b, min, skip, indent, false) {
+        if let Ok((placed, _)) = self.place(units, &b, min, skip, indent, false) {
             if !placed.is_empty() && self.commit(p, page, placed, min, apply, v)? {
                 return Ok(min);
             }

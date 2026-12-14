@@ -287,6 +287,22 @@ impl FontFace {
             .collect()
     }
 
+    /// Depth of the font's descender below the baseline, in em units
+    /// (OS/2 `sTypoDescender`, falling back to `hhea.descender`).
+    /// Returns `None` when the font has neither table or a zero em size.
+    pub fn descender_em(&self) -> Option<f64> {
+        let font = FontRef::new(&self.data).ok()?;
+        let upem = f64::from(font.head().ok()?.units_per_em());
+        if upem <= 0. {
+            return None;
+        }
+        let descender = match font.os2() {
+            Ok(os2) => f64::from(os2.s_typo_descender()),
+            Err(_) => f64::from(font.hhea().ok()?.descender().to_i16()),
+        };
+        Some(-descender / upem)
+    }
+
     fn missing_advance_em(&self, codepoint: u32) -> f32 {
         let default = self.advances_em.first().copied().unwrap_or_default();
         self.asset_index
