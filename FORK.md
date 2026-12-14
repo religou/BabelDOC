@@ -7,6 +7,8 @@
 1. 排版新增两个参数（这部分改动同时作为 PR 提交给上游，默认值与上游行为一致）：
    - `min_font_scale`：译文字号的最小缩放比例，范围 0.1–1.0，默认 0.1。
    - `expand_before_shrink`：默认关。打开后，译文放不下原文框时，先保持字号往右、再往下扩框，仍放不下才缩小字号，最小到 `min_font_scale`；到下限还放不下就允许文字超出原文框。
+     - 扩框时，页面上的线条和矩形（表格线、边框）和文字一样算障碍物，所以译文不会撑出所在的表格单元格。
+     - 排成一行的译文会整体上移基础字体下沿深度（OS/2 `sTypoDescender`，最多 0.3em）乘以字号的距离。生成的字形基线落在原文框底边上，而原文框底边是原文字体的下沿线；不上移的话，保持原字号的译文会比原文基线低，压到紧贴原文下方的表格线。多行段落不受影响。
    - 传参方式：`TranslationConfig(min_font_scale=..., expand_before_shrink=...)`、CLI `--min-font-scale` / `--expand-before-shrink`；未显式传参时读环境变量 `BABELDOC_MIN_FONT_SCALE`、`BABELDOC_EXPAND_BEFORE_SHRINK`。pdf2zh-next 不认识这两个参数，应用通过环境变量启用。
 2. 版本号改为 `0.7.1+hengrui.N`（只改 `pyproject.toml`，代码里的 `__version__` 保持 `0.7.1`，避免影响缓存和离线资源包的版本判断）。每次修改递增 N。
 
@@ -29,10 +31,14 @@ $env:CFLAGS_x86_64_pc_windows_gnu = "-I$zlib"
 $env:CFLAGS_x86_64_unknown_linux_gnu = "-I$zlib"
 
 # Windows（本机开发用）
-uv run --no-project --with maturin==1.16.0 --with ziglang maturin build --release --locked --zig --target x86_64-pc-windows-gnu --out dist
+# maturin 1.13 起用 zig 链接 windows-gnu 时会生成 rust/target/maturin/<模块名>.def，
+# 里面按完整模块名写成 PyInit_babeldoc._rust_il，链接时报 undefined symbol。
+# 在那个位置放一个同名目录，maturin 写不进去就会跳过这一步（只打印一条警告），rustc 自己的导出表是对的。
+New-Item -ItemType Directory rust\target\maturin\babeldoc._rust_il.def -Force | Out-Null
+uv run --no-project --with maturin==1.15.0 --with ziglang maturin build --release --locked --zig --target x86_64-pc-windows-gnu --out dist
 
 # Linux（Docker 镜像用，python:3.12-slim-bookworm 的 glibc 是 2.36）
-uv run --no-project --with maturin==1.16.0 --with ziglang maturin build --release --locked --zig --target x86_64-unknown-linux-gnu --compatibility manylinux_2_28 --out dist
+uv run --no-project --with maturin==1.15.0 --with ziglang maturin build --release --locked --zig --target x86_64-unknown-linux-gnu --compatibility manylinux_2_28 --out dist
 ```
 
 有 Docker 的机器也可以按上游 `.github/workflows/build-wheel-matrix.yml` 在 `quay.io/pypa/manylinux_2_28_x86_64` 镜像里构建 Linux wheel；有 MSVC 的机器可以直接 `maturin build --release --locked --out dist` 构建 Windows wheel。
