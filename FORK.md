@@ -8,6 +8,7 @@
    - `min_font_scale`：译文字号的最小缩放比例，范围 0.1–1.0，默认 0.1。
    - `expand_before_shrink`：默认关。打开后，译文放不下原文框时，先保持字号往右、再往下扩框，仍放不下才缩小字号，最小到 `min_font_scale`；到下限还放不下就允许文字超出原文框。
      - 扩框时，页面上的线条和矩形（表格线、边框）和文字一样算障碍物，所以译文不会撑出所在的表格单元格。
+     - 原文占多行、且一段里前后两部分字号相差 15% 以上（各至少 2 个非空格字符）时，译文在字号变化处换行。用于段落识别把标题和副标题合成一段的情况，比如 24pt 的 “Blank CRF (Unique)” 和 18pt 的 “Unique Case Report Form”。
      - 排成一行的译文会整体上移基础字体下沿深度（OS/2 `sTypoDescender`，最多 0.3em）乘以字号的距离。生成的字形基线落在原文框底边上，而原文框底边是原文字体的下沿线；不上移的话，保持原字号的译文会比原文基线低，压到紧贴原文下方的表格线。多行段落不受影响。
    - 传参方式：`TranslationConfig(min_font_scale=..., expand_before_shrink=...)`、CLI `--min-font-scale` / `--expand-before-shrink`；未显式传参时读环境变量 `BABELDOC_MIN_FONT_SCALE`、`BABELDOC_EXPAND_BEFORE_SHRINK`。pdf2zh-next 不认识这两个参数，应用通过环境变量启用。
 2. 版本号改为 `0.7.1+hengrui.N`（只改 `pyproject.toml`，代码里的 `__version__` 保持 `0.7.1`，避免影响缓存和离线资源包的版本判断）。每次修改递增 N。
