@@ -38,6 +38,14 @@ New-Item -ItemType Directory rust\target\maturin\babeldoc._rust_il.def -Force | 
 uv run --no-project --with maturin==1.15.0 --with ziglang maturin build --release --locked --zig --target x86_64-pc-windows-gnu --out dist
 
 # Linux（Docker 镜像用，python:3.12-slim-bookworm 的 glibc 是 2.36）
+# 1. 宿主上编译的构建脚本依赖（getrandom）要用 dlltool，Windows 目标时 cargo-zigbuild 会自动提供，Linux 目标时要手动把它的 wrapper 目录加进 PATH
+$env:PATH = (Get-ChildItem "$env:LOCALAPPDATA\cargo-zigbuild\*\wrappers\*\dlltool.exe" | Sort-Object LastWriteTime | Select-Object -Last 1).DirectoryName + ";$env:PATH"
+# 2. freetype-sys 按动态库链接 libz（-lz），zig 交叉链接时找不到 libz.so。用 libz-sys 的 zlib 源码编一个只供链接用的 libz.so，
+#    运行时用的是系统自带的 libz.so.1（Debian 基础镜像自带 zlib1g）
+$lz = "$PWD\rust\target\linux-libz"; New-Item -ItemType Directory $lz -Force | Out-Null
+$src = @(Get-ChildItem $zlib -Filter *.c | Where-Object Name -notmatch '^(example|minigzip)' | ForEach-Object FullName)
+uv run --no-project --with ziglang python -m ziglang cc -target x86_64-linux-gnu.2.28 -shared -fPIC -O2 -DHAVE_UNISTD_H -DHAVE_STDARG_H -D_LARGEFILE64_SOURCE=1 "-I$zlib" '-Wl,-soname,libz.so.1' -o "$lz\libz.so" @src
+$env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-L native=$lz"
 uv run --no-project --with maturin==1.15.0 --with ziglang maturin build --release --locked --zig --target x86_64-unknown-linux-gnu --compatibility manylinux_2_28 --out dist
 ```
 
