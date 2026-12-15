@@ -701,6 +701,11 @@ fn process_page(
             )?;
         }
     }
+    let merged_cells = if inputs.config.merge_cell_lines {
+        merge_cell_lines(page, v)?
+    } else {
+        vec![]
+    };
     for child_index in 0..page.pdf_paragraph_len(v)? {
         let p = page.pdf_paragraph_at(v, child_index)?;
         split_lines(&p, v)?;
@@ -710,6 +715,11 @@ fn process_page(
         add_spaces(&p, v)?;
         spacing(&p, v)?;
         update(&p, v, false)?;
+    }
+    // After `spacing`, which trims spaces at line ends.
+    for p in &merged_cells {
+        space_line_joints(p, v)?;
+        update(p, v, false)?;
     }
     // Splitting and merging mutate the page paragraph collection, so keep its initial snapshot.
     let initial_paragraphs = page.pdf_paragraph_iter(v)?.collect::<Result<Vec<_>, _>>()?;
@@ -912,6 +922,324 @@ fn process_page(
         }
     }
     Ok(())
+}
+/// Layout class the layout parser gives each text line that no model box covers.
+const FALLBACK_LINE: &str = "fallback_line";
+/// Cell-line merge tolerances, in units of the line's font size.
+/// Lines count as aligned when their left edges, centres or right edges are this close.
+const CELL_ALIGN_EM: f64 = 0.2;
+/// Largest blank gap between the font boxes of two stacked lines.
+const CELL_MAX_GAP_EM: f64 = 0.5;
+/// Largest overlap between the font boxes of two stacked lines.
+const CELL_MAX_OVERLAP_EM: f64 = 0.3;
+/// Largest relative font size difference between two merged lines.
+const CELL_MAX_SIZE_DIFF: f64 = 0.1;
+/// Lines and rectangles narrower than this have no horizontal edge that can
+/// separate two lines (see `Typesetting::line_limit`).
+const CELL_MIN_EDGE_SPAN: f64 = 1.;
+/// Checkbox glyphs that start a new option in CRF lists, besides the
+/// layout helper's bullet characters.
+const CELL_OPTION_MARKERS: &[char] = &['◻', '□', '☐', '☑', '☒', '◼', '◯', '❑', '❒'];
+
+/// A `fallback_line` paragraph as seen by `merge_cell_lines`.
+struct CellLine {
+    paragraph: P,
+    /// Union of the characters' font boxes: x, y, x2, y2 (PDF space, y up).
+    /// Unlike visual boxes these have the same height on every line, so the
+    /// gap between stacked lines does not depend on the glyphs.
+    b: (f64, f64, f64, f64),
+    size: f64,
+    xobj: Option<i64>,
+    /// Starts with a bullet or checkbox, i.e. begins a new list option.
+    option: bool,
+}
+
+fn cell_line(p: &P, v: &mut View<'_>) -> Result<Option<CellLine>, StageError> {
+    if p.layout_label(v)?.as_deref() != Some(FALLBACK_LINE) {
+        return Ok(None);
+    }
+    let cs = all_chars(p, v)?;
+    let mut first = None;
+    let mut boxes = vec![];
+    for c in &cs {
+        if c.vertical(v)?.unwrap_or(false) {
+            return Ok(None);
+        }
+        boxes.push(match c.r#box(v)? {
+            Some(b) => box_read(&b, v)?,
+            None => visual(c, v)?,
+        });
+        if first.is_none() && !space(c.char_unicode(v)?.as_deref().unwrap_or("")) {
+            first = Some(c.clone());
+        }
+    }
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let size = first
+        .pdf_style(v)?
+        .and_then(|s| s.font_size(v).ok().flatten())
+        .unwrap_or(0.);
+    if !(size > 0.) {
+        return Ok(None);
+    }
+    let u = union(&boxes)?;
+    let text = first.char_unicode(v)?.clone().unwrap_or_default();
+    let option = lh::is_bullet_point(&character(&first, v)?)
+        || text.chars().next().is_some_and(|c| CELL_OPTION_MARKERS.contains(&c));
+    Ok(Some(CellLine {
+        paragraph: p.retain(v)?,
+        b: (
+            need(u.x, "x")?,
+            need(u.y, "y")?,
+            need(u.x2, "x2")?,
+            need(u.y2, "y2")?,
+        ),
+        size,
+        xobj: first.xobj_id(v)?,
+        option,
+    }))
+}
+
+/// Edges `(x, x2, y)` of page lines and rectangles that can separate stacked
+/// lines: table row borders, cell frames, shaded bands.
+fn horizontal_edges(page: &Page, v: &View<'_>) -> Result<Vec<(f64, f64, f64)>, StageError> {
+    let mut shapes = vec![];
+    for c in page.pdf_curve_iter(v)? {
+        if let Some(b) = c?.r#box(v)? {
+            shapes.push(box_read(&b, v)?);
+        }
+    }
+    for r in page.pdf_rectangle_iter(v)? {
+        let r = r?;
+        if r.debug_info(v)?.unwrap_or(false) {
+            continue;
+        }
+        if let Some(b) = r.r#box(v)? {
+            shapes.push(box_read(&b, v)?);
+        }
+    }
+    let mut edges = vec![];
+    for s in shapes {
+        let (Some(x), Some(y), Some(x2), Some(y2)) = (s.x, s.y, s.x2, s.y2) else {
+            continue;
+        };
+        if x2 - x < CELL_MIN_EDGE_SPAN {
+            continue;
+        }
+        edges.push((x, x2, y));
+        edges.push((x, x2, y2));
+    }
+    Ok(edges)
+}
+
+/// Whether `lower` continues the text of `upper` inside the same cell.
+fn continues_cell(upper: &CellLine, lower: &CellLine, edges: &[(f64, f64, f64)]) -> bool {
+    let (ax, ay, ax2, ay2) = upper.b;
+    let (bx, by, bx2, by2) = lower.b;
+    let size = upper.size;
+    if upper.xobj != lower.xobj
+        || lower.option
+        || (upper.size - lower.size).abs() > CELL_MAX_SIZE_DIFF * size
+    {
+        return false;
+    }
+    let gap = ay - by2;
+    if gap > CELL_MAX_GAP_EM * size || gap < -CELL_MAX_OVERLAP_EM * size {
+        return false;
+    }
+    let (left, right) = (ax.max(bx), ax2.min(bx2));
+    if left >= right {
+        return false;
+    }
+    let tolerance = CELL_ALIGN_EM * size;
+    let aligned = (ax - bx).abs() <= tolerance
+        || (ax2 - bx2).abs() <= tolerance
+        || ((ax + ax2) / 2. - (bx + bx2) / 2.).abs() <= tolerance;
+    if !aligned {
+        return false;
+    }
+    // A border or band edge between the two lines' middles means different rows.
+    let (upper_mid, lower_mid) = ((ay + ay2) / 2., (by + by2) / 2.);
+    !edges
+        .iter()
+        .any(|&(x, x2, y)| x < right && x2 > left && y > lower_mid && y < upper_mid)
+}
+
+/// Text inside a detected table usually gets no text box from the layout
+/// model, so the layout parser gives each of its lines its own
+/// `fallback_line` box and every line becomes a paragraph of its own. A cell
+/// header such as "Start Date" wrapped as "Star / t / Dat / e" is then
+/// translated piece by piece. This merges stacked `fallback_line` paragraphs
+/// that are aligned, have the same font size, sit directly on top of each
+/// other with no page line between them, and where the lower one does not
+/// start a new list option. Merged paragraphs keep the first line's layout
+/// and are returned so `space_line_joints` can run on them later.
+fn merge_cell_lines(page: &Page, v: &mut View<'_>) -> Result<Vec<P>, StageError> {
+    let initial = page.pdf_paragraph_iter(v)?.collect::<Result<Vec<_>, _>>()?;
+    let paragraphs = initial
+        .iter()
+        .map(|p| p.retain(v))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut lines = vec![];
+    let mut line_of = vec![None; paragraphs.len()];
+    for (index, p) in paragraphs.iter().enumerate() {
+        if let Some(line) = cell_line(p, v)? {
+            line_of[index] = Some(lines.len());
+            lines.push(line);
+        }
+    }
+    if lines.len() < 2 {
+        return Ok(vec![]);
+    }
+    let edges = horizontal_edges(page, v)?;
+    // Top to bottom; each line takes the closest free line below it.
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by(|&a, &b| lines[b].b.3.total_cmp(&lines[a].b.3));
+    let mut next = vec![None; lines.len()];
+    let mut has_previous = vec![false; lines.len()];
+    for &a in &order {
+        let mut best: Option<(usize, f64)> = None;
+        for &b in &order {
+            if a == b || has_previous[b] || !continues_cell(&lines[a], &lines[b], &edges) {
+                continue;
+            }
+            let gap = (lines[a].b.1 - lines[b].b.3).abs();
+            if best.is_none_or(|(_, g)| gap < g) {
+                best = Some((b, gap));
+            }
+        }
+        if let Some((b, _)) = best {
+            next[a] = Some(b);
+            has_previous[b] = true;
+        }
+    }
+    let mut merged_away = vec![false; lines.len()];
+    let mut merged = vec![];
+    for head in 0..lines.len() {
+        if has_previous[head] || next[head].is_none() {
+            continue;
+        }
+        let target = &lines[head].paragraph;
+        merged.push(target.clone());
+        let mut member = next[head];
+        while let Some(m) = member {
+            let source = &lines[m].paragraph;
+            for child_index in 0..source.pdf_paragraph_composition_len(v)? {
+                let value = source.pdf_paragraph_composition_at(v, child_index)?.share(v)?;
+                target.push_pdf_paragraph_composition(v, value)?;
+            }
+            merged_away[m] = true;
+            member = next[m];
+        }
+        update(target, v, false)?;
+    }
+    let mut kept = vec![];
+    for (index, p) in paragraphs.iter().enumerate() {
+        if line_of[index].is_some_and(|line| merged_away[line]) {
+            continue;
+        }
+        kept.push(p.share(v)?);
+    }
+    page.set_pdf_paragraph(v, kept)?;
+    Ok(merged)
+}
+/// Width of the space `space_line_joints` adds; it only has to exist.
+const JOINT_SPACE_WIDTH: f64 = 0.1;
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+}
+/// Ends every line of a merged cell paragraph, except the last, with a space.
+/// Stacked cell lines usually have touching font boxes, which
+/// `Layout::is_newline` does not treat as a line break, so without this the
+/// lines would be joined with no space ("Type of" + "Treatment" →
+/// "Type ofTreatment"). Words that the source wrapped mid-word come out split
+/// ("Star t Dat e"); the translator reads them fine, and glossary matching
+/// can ignore whitespace. No space after a hyphen or next to CJK text.
+///
+/// `split_lines` can keep two wrapped lines in one `pdf_line` when their
+/// visible boxes nearly touch, so wraps are also looked for inside a line:
+/// a character whose font box starts at or below the previous character's
+/// and lies left of its end.
+fn space_line_joints(p: &P, v: &mut View<'_>) -> Result<(), StageError> {
+    let composition_len = p.pdf_paragraph_composition_len(v)?;
+    for i in 0..composition_len {
+        let composition = p.pdf_paragraph_composition_at(v, i)?;
+        let Some(line) = composition.pdf_line(v)? else {
+            continue;
+        };
+        let initial = line.pdf_character_iter(v)?.collect::<Result<Vec<_>, _>>()?;
+        let cs = initial
+            .iter()
+            .map(|c| c.retain(v))
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_line_start = if i + 1 < composition_len {
+            let next = p.pdf_paragraph_composition_at(v, i + 1)?;
+            match next.pdf_line(v)? {
+                Some(_) => chars(&next, v)?.first().cloned(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let mut out = vec![];
+        let mut dummy_indices = vec![];
+        let mut changed = false;
+        for (k, ch) in cs.iter().enumerate() {
+            out.push(ch.share(v)?);
+            let (next, wrap) = match cs.get(k + 1) {
+                Some(next) => (Some(next.clone()), wraps(ch, next, v)?),
+                // `split_lines` lines are stacked, so a line end is a wrap.
+                None => (next_line_start.clone(), true),
+            };
+            let Some(next) = next else { continue };
+            if !wrap || !joint_needs_space(ch, &next, v)? {
+                continue;
+            }
+            // Inside the last glyph's visible box, so the paragraph box (a
+            // union of visible boxes) does not grow towards the cell border.
+            let bb = visual(ch, v)?;
+            let x = need(bb.x2, "x2")?;
+            dummy_indices.push(out.len());
+            out.push(dummy(
+                ch,
+                B {
+                    x: Some(x - JOINT_SPACE_WIDTH),
+                    y: bb.y,
+                    x2: Some(x),
+                    y2: bb.y2,
+                },
+                v,
+            )?);
+            changed = true;
+        }
+        if changed {
+            line.set_pdf_character(v, out)?;
+            for index in dummy_indices {
+                dummy_share_box(&line.pdf_character_at(v, index)?, v)?;
+            }
+        }
+    }
+    Ok(())
+}
+/// Whether `next` starts a new visual line after `previous` (see `space_line_joints`).
+fn wraps(previous: &C, next: &C, v: &View<'_>) -> Result<bool, StageError> {
+    let (Some(a), Some(b)) = (previous.r#box(v)?, next.r#box(v)?) else {
+        return Ok(false);
+    };
+    let (a, b) = (box_read(&a, v)?, box_read(&b, v)?);
+    let height = need(a.y2, "y2")? - need(a.y, "y")?;
+    Ok(need(b.y2, "y2")? <= need(a.y, "y")? + 0.25 * height && need(b.x, "x")? < need(a.x2, "x2")?)
+}
+/// No space next to an existing space or CJK text, or after a hyphen or slash.
+fn joint_needs_space(previous: &C, next: &C, v: &View<'_>) -> Result<bool, StageError> {
+    let lt = previous.char_unicode(v)?.clone().unwrap_or_default();
+    let nt = next.char_unicode(v)?.clone().unwrap_or_default();
+    Ok(!(space(&lt)
+        || space(&nt)
+        || lt.ends_with(['-', '‐', '/'])
+        || lt.chars().last().is_some_and(is_cjk)
+        || nt.chars().next().is_some_and(is_cjk)))
 }
 fn fix_overlap(paras: &[P], page: &Page, v: &mut View<'_>) -> Result<(), StageError> {
     let n = paras.len();

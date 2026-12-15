@@ -340,6 +340,18 @@ def create_parser():
         help="When translated text does not fit its box, grow the box right and then down before shrinking the font; text that still does not fit at --min-font-scale overflows. Defaults to env BABELDOC_EXPAND_BEFORE_SHRINK.",
     )
     translation_group.add_argument(
+        "--merge-cell-lines",
+        action="store_true",
+        default=None,
+        help="Merge stacked lines of one table cell into one paragraph when the layout model found no text box for them (otherwise every line is translated on its own). Defaults to env BABELDOC_MERGE_CELL_LINES.",
+    )
+    translation_group.add_argument(
+        "--glossary-ignore-whitespace",
+        action="store_true",
+        default=None,
+        help="Also match glossary terms with all whitespace removed, so terms hit words split across lines (e.g. 'Star t Dat e' for 'Start Date'). Defaults to env BABELDOC_GLOSSARY_IGNORE_WHITESPACE.",
+    )
+    translation_group.add_argument(
         "--only-include-translated-page",
         action="store_true",
         default=False,
@@ -757,6 +769,8 @@ async def main():
             primary_font_family=args.primary_font_family,
             min_font_scale=args.min_font_scale,
             expand_before_shrink=args.expand_before_shrink,
+            merge_cell_lines=args.merge_cell_lines,
+            glossary_ignore_whitespace=args.glossary_ignore_whitespace,
             only_include_translated_page=args.only_include_translated_page,
             save_auto_extracted_glossary=args.save_auto_extracted_glossary,
             enable_graphic_element_process=not args.disable_graphic_element_process,

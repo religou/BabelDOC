@@ -925,6 +925,7 @@ def _rust_stage_configs(config, run_context):
         "merge_alternating_line_numbers": config.merge_alternating_line_numbers,
         "split_short_lines": config.split_short_lines,
         "short_line_split_factor": config.short_line_split_factor,
+        "merge_cell_lines": config.merge_cell_lines,
         "formular_font_pattern": config.formular_font_pattern,
     }
     styles = {

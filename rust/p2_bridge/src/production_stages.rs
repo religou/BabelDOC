@@ -123,6 +123,7 @@ pub fn paragraph_finder(
         short_line_split_factor: field(config, "short_line_split_factor")
             .and_then(Value::as_f64)
             .unwrap_or(0.8),
+        merge_cell_lines: bool_field(config, "merge_cell_lines", false),
         formula_font_pattern_hits,
     };
     let mut ids = RandomDebugIdSource;

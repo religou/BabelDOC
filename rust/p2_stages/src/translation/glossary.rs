@@ -26,6 +26,12 @@ pub struct Glossary {
     pub name: String,
     pub entries: Vec<GlossaryEntry>,
     matcher: Option<AhoCorasick>,
+    /// When set, `active_entries_for_text` also matches with all whitespace
+    /// removed from both the text and the sources (see `with_ignore_whitespace`).
+    ignore_whitespace: bool,
+    /// Built on first use: matcher over whitespace-free sources and, for each
+    /// of its patterns, the index into `entries`.
+    compact_matcher: std::sync::OnceLock<Option<(AhoCorasick, Vec<usize>)>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,7 +128,45 @@ impl Glossary {
             name: name.into(),
             entries: unique,
             matcher,
+            ignore_whitespace: false,
+            compact_matcher: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Also match sources against the text with all whitespace removed on
+    /// both sides, so a term still hits when the source text has words split
+    /// by spaces, e.g. "Star t Dat e" for "Start Date". This happens when a
+    /// narrow table cell wraps inside words and its lines are joined with
+    /// spaces. Matching stays case-insensitive and ignores word boundaries,
+    /// like the default matching.
+    pub fn with_ignore_whitespace(mut self, enabled: bool) -> Self {
+        self.ignore_whitespace = enabled;
+        self
+    }
+
+    fn compact_matcher(&self) -> Option<&(AhoCorasick, Vec<usize>)> {
+        self.compact_matcher
+            .get_or_init(|| {
+                let mut patterns = Vec::new();
+                let mut indices = Vec::new();
+                for (index, entry) in self.entries.iter().enumerate() {
+                    let compact = remove_python_whitespace(&entry.source);
+                    if !compact.is_empty() {
+                        patterns.push(compact);
+                        indices.push(index);
+                    }
+                }
+                if patterns.is_empty() {
+                    return None;
+                }
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::Standard)
+                    .ascii_case_insensitive(true)
+                    .build(&patterns)
+                    .ok()
+                    .map(|matcher| (matcher, indices))
+            })
+            .as_ref()
     }
 
     pub fn active_entries_for_text(&self, text: &str) -> Vec<(String, String)> {
@@ -131,16 +175,28 @@ impl Glossary {
         };
         let normalized = normalize_match_text(text);
         let mut seen = std::collections::HashSet::new();
-        matcher
+        let mut hits: Vec<usize> = matcher
             .find_overlapping_iter(normalized.as_bytes())
-            .filter_map(|mat| {
-                let index = mat.pattern().as_usize();
-                seen.insert(index).then(|| {
-                    (
-                        self.entries[index].source.clone(),
-                        self.entries[index].target.clone(),
-                    )
-                })
+            .map(|mat| mat.pattern().as_usize())
+            .filter(|index| seen.insert(*index))
+            .collect();
+        if self.ignore_whitespace
+            && let Some((compact, indices)) = self.compact_matcher()
+        {
+            let text = remove_python_whitespace(&normalized);
+            hits.extend(
+                compact
+                    .find_overlapping_iter(text.as_bytes())
+                    .map(|mat| indices[mat.pattern().as_usize()])
+                    .filter(|index| seen.insert(*index)),
+            );
+        }
+        hits.into_iter()
+            .map(|index| {
+                (
+                    self.entries[index].source.clone(),
+                    self.entries[index].target.clone(),
+                )
             })
             .collect()
     }
@@ -165,6 +221,12 @@ pub fn normalize_source(source: &str) -> String {
 
 fn normalize_match_text(text: &str) -> String {
     collapse_python_whitespace(text)
+}
+
+fn remove_python_whitespace(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !is_python_strip_whitespace(*ch))
+        .collect()
 }
 
 fn collapse_python_whitespace(text: &str) -> String {

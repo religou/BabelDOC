@@ -193,7 +193,8 @@ pub fn process(
         output_path(config, "auto_extractor_glossary.csv")?,
     ];
     let start = usage_counters(translator_service.bind(py))?;
-    let glossaries = root.user_glossaries();
+    let glossaries =
+        crate::shared_context::glossaries_ignoring_whitespace(config, root.user_glossaries());
     let translator = translator_service.clone_ref(py);
     let recorder = Recorder::for_dispatcher(py, dispatcher.bind(py));
     let service = PythonService {

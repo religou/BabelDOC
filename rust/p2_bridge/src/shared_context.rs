@@ -2,6 +2,22 @@ use babeldoc_p2_stages::runtime::shared_context::{SharedContextRoot, TitleContex
 use babeldoc_p2_stages::translation::glossary::{Glossary, GlossaryEntry};
 use pyo3::prelude::*;
 
+/// Applies `TranslationConfig.glossary_ignore_whitespace` (false when the
+/// attribute is missing) to glossaries about to be matched against text.
+pub fn glossaries_ignoring_whitespace(
+    config: &Bound<'_, PyAny>,
+    glossaries: Vec<Glossary>,
+) -> Vec<Glossary> {
+    let enabled = config
+        .getattr("glossary_ignore_whitespace")
+        .and_then(|value| value.extract::<bool>())
+        .unwrap_or(false);
+    glossaries
+        .into_iter()
+        .map(|glossary| glossary.with_ignore_whitespace(enabled))
+        .collect()
+}
+
 #[pyclass(name = "SharedContextCrossSplitPart")]
 pub struct PySharedContextCrossSplitPart {
     pub root: SharedContextRoot,

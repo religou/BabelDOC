@@ -31,6 +31,9 @@ pub struct ParagraphFinderConfig {
     pub merge_alternating_line_numbers: Option<bool>,
     pub split_short_lines: bool,
     pub short_line_split_factor: f64,
+    /// Merge the stacked `fallback_line` paragraphs of one table cell
+    /// (see `paragraph_finder::merge_cell_lines`). Off keeps upstream output.
+    pub merge_cell_lines: bool,
     pub formula_font_pattern_hits: Option<BTreeSet<String>>,
 }
 

@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_MIN_FONT_SCALE = 0.1
 MIN_FONT_SCALE_ENV = "BABELDOC_MIN_FONT_SCALE"
 EXPAND_BEFORE_SHRINK_ENV = "BABELDOC_EXPAND_BEFORE_SHRINK"
+MERGE_CELL_LINES_ENV = "BABELDOC_MERGE_CELL_LINES"
+GLOSSARY_IGNORE_WHITESPACE_ENV = "BABELDOC_GLOSSARY_IGNORE_WHITESPACE"
 
 
 def _resolve_min_font_scale(value: float | None) -> float:
@@ -42,15 +44,20 @@ def _resolve_min_font_scale(value: float | None) -> float:
     return float(value)
 
 
-def _resolve_expand_before_shrink(value: bool | None) -> bool:
+def _resolve_bool_option(value: bool | None, env: str) -> bool:
+    """Explicit value wins; otherwise read `env`, where unset means False."""
     if value is not None:
         return bool(value)
-    raw = os.environ.get(EXPAND_BEFORE_SHRINK_ENV, "").strip().lower()
+    raw = os.environ.get(env, "").strip().lower()
     if raw in ("", "0", "false", "no", "off"):
         return False
     if raw in ("1", "true", "yes", "on"):
         return True
-    raise ValueError(f"{EXPAND_BEFORE_SHRINK_ENV} must be a boolean, got {raw!r}")
+    raise ValueError(f"{env} must be a boolean, got {raw!r}")
+
+
+def _resolve_expand_before_shrink(value: bool | None) -> bool:
+    return _resolve_bool_option(value, EXPAND_BEFORE_SHRINK_ENV)
 
 
 class WatermarkOutputMode(enum.Enum):
@@ -264,6 +271,8 @@ class TranslationConfig:
         disable_parser_resource_limits: bool = False,
         min_font_scale: float | None = None,
         expand_before_shrink: bool | None = None,
+        merge_cell_lines: bool | None = None,
+        glossary_ignore_whitespace: bool | None = None,
     ):
         if type(disable_parser_resource_limits) is not bool:
             raise TypeError("disable_parser_resource_limits must be a bool")
@@ -434,6 +443,16 @@ class TranslationConfig:
         self.min_font_scale = _resolve_min_font_scale(min_font_scale)
         self.expand_before_shrink = _resolve_expand_before_shrink(
             expand_before_shrink
+        )
+        # Paragraph finding: merge the per-line paragraphs of one table cell
+        # (text the layout model gave no text box, see paragraph_finder.rs).
+        self.merge_cell_lines = _resolve_bool_option(
+            merge_cell_lines, MERGE_CELL_LINES_ENV
+        )
+        # Glossary matching: also match with whitespace removed, so terms hit
+        # words split across lines ("Star t Dat e" for "Start Date").
+        self.glossary_ignore_whitespace = _resolve_bool_option(
+            glossary_ignore_whitespace, GLOSSARY_IGNORE_WHITESPACE_ENV
         )
 
         self.metadata_extra_data = metadata_extra_data
