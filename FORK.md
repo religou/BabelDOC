@@ -11,7 +11,11 @@
      - 原文占多行、且一段里前后两部分字号相差 15% 以上（各至少 2 个非空格字符）时，译文在字号变化处换行。用于段落识别把标题和副标题合成一段的情况，比如 24pt 的 “Blank CRF (Unique)” 和 18pt 的 “Unique Case Report Form”。
      - 排成一行的译文会整体上移基础字体下沿深度（OS/2 `sTypoDescender`，最多 0.3em）乘以字号的距离。生成的字形基线落在原文框底边上，而原文框底边是原文字体的下沿线；不上移的话，保持原字号的译文会比原文基线低，压到紧贴原文下方的表格线。多行段落不受影响。
    - 传参方式：`TranslationConfig(min_font_scale=..., expand_before_shrink=...)`、CLI `--min-font-scale` / `--expand-before-shrink`；未显式传参时读环境变量 `BABELDOC_MIN_FONT_SCALE`、`BABELDOC_EXPAND_BEFORE_SHRINK`。pdf2zh-next 不认识这两个参数，应用通过环境变量启用。
-2. 版本号改为 `0.7.1+hengrui.N`（只改 `pyproject.toml`，代码里的 `__version__` 保持 `0.7.1`，避免影响缓存和离线资源包的版本判断）。每次修改递增 N。
+2. 表格单元格文字新增两个选项（默认都关，关闭时输出和上游一致）：
+   - `merge_cell_lines`：版面模型通常不给表格里的文字生成文本框，版面解析就给每一行单独生成一个 `fallback_line` 版面框，段落识别再把每行当成一段，窄列表头（如折成 `Star / t / Dat / e` 的 Start Date）被逐行拆开翻译。打开后，段落识别把同一单元格里上下相接的 `fallback_line` 段落合成一段（`paragraph_finder.rs::merge_cell_lines`）。合并条件：左边、中线或右边对齐；字号相差不超过 10%；字体框间距不超过 0.5em、重叠不超过 0.3em；两行中线之间没有页面线条或矩形的横边（表格行线、底色块）；下一行不以项目符号或复选框（`○ ◻` 等）开头。合并后每行行尾补一个空格（连字符、斜杠后和中日韩文字两侧不补），所以断在词中间的地方会变成 `Star t Dat e`。
+   - `glossary_ignore_whitespace`：术语匹配时，把术语原文和待译文本里的空白都去掉再匹配一次（`glossary.rs`），两次命中合并，`Star t Dat e` 也能命中术语 `Start Date`。和原有匹配一样不区分大小写、不看单词边界，命中只是让术语进入提示词的术语表。
+   - 传参方式：`TranslationConfig(merge_cell_lines=..., glossary_ignore_whitespace=...)`、CLI `--merge-cell-lines` / `--glossary-ignore-whitespace`；未显式传参时读环境变量 `BABELDOC_MERGE_CELL_LINES`、`BABELDOC_GLOSSARY_IGNORE_WHITESPACE`。
+3. 版本号改为 `0.7.1+hengrui.N`（只改 `pyproject.toml`，代码里的 `__version__` 保持 `0.7.1`，避免影响缓存和离线资源包的版本判断）。每次修改递增 N。
 
 代码分支：`hengrui/0.7.1`（fork 专用，包含版本号和本说明）；`typesetting-expand-before-shrink`（只含功能改动，用于给上游提 PR）。
 
