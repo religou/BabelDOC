@@ -1529,10 +1529,7 @@ pub fn process(
         .to_owned();
     let write_tracking =
         config.getattr("debug")?.extract::<bool>()? || !config.getattr("working_dir")?.is_none();
-    let glossaries = crate::shared_context::glossaries_ignoring_whitespace(
-        config,
-        root.get_glossaries_for_translation(auto_extract),
-    );
+    let glossaries = crate::shared_context::translation_glossaries(config, &root, auto_extract);
     let roles = stage::role_block(custom_prompt.as_deref(), &lang_out);
     let regex_service_for_parse = translator_service.clone_ref(py);
     let recorder = Recorder::for_dispatcher(py, dispatcher.bind(py));

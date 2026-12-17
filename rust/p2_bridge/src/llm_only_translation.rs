@@ -288,10 +288,7 @@ pub fn process(
         .getattr("auto_extract_glossary")
         .and_then(|v| v.extract::<bool>())
         .unwrap_or(false);
-    let glossaries = crate::shared_context::glossaries_ignoring_whitespace(
-        config,
-        root.get_glossaries_for_translation(auto_extract),
-    );
+    let glossaries = crate::shared_context::translation_glossaries(config, &root, auto_extract);
     let roles = role_block(custom.as_deref(), &lang);
     let mut by_id = HashMap::new();
     for job in jobs {

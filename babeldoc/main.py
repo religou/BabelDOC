@@ -352,6 +352,12 @@ def create_parser():
         help="Also match glossary terms with all whitespace removed, so terms hit words split across lines (e.g. 'Star t Dat e' for 'Start Date'). Defaults to env BABELDOC_GLOSSARY_IGNORE_WHITESPACE.",
     )
     translation_group.add_argument(
+        "--keep-glossaries-with-auto-extract",
+        action="store_true",
+        default=None,
+        help="With automatic term extraction on, keep the user glossaries in effect during translation; they win over auto-extracted terms with the same source. Defaults to env BABELDOC_KEEP_GLOSSARIES_WITH_AUTO_EXTRACT.",
+    )
+    translation_group.add_argument(
         "--only-include-translated-page",
         action="store_true",
         default=False,
@@ -771,6 +777,7 @@ async def main():
             expand_before_shrink=args.expand_before_shrink,
             merge_cell_lines=args.merge_cell_lines,
             glossary_ignore_whitespace=args.glossary_ignore_whitespace,
+            keep_glossaries_with_auto_extract=args.keep_glossaries_with_auto_extract,
             only_include_translated_page=args.only_include_translated_page,
             save_auto_extracted_glossary=args.save_auto_extracted_glossary,
             enable_graphic_element_process=not args.disable_graphic_element_process,

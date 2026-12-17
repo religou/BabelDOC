@@ -24,6 +24,7 @@ MIN_FONT_SCALE_ENV = "BABELDOC_MIN_FONT_SCALE"
 EXPAND_BEFORE_SHRINK_ENV = "BABELDOC_EXPAND_BEFORE_SHRINK"
 MERGE_CELL_LINES_ENV = "BABELDOC_MERGE_CELL_LINES"
 GLOSSARY_IGNORE_WHITESPACE_ENV = "BABELDOC_GLOSSARY_IGNORE_WHITESPACE"
+KEEP_GLOSSARIES_WITH_AUTO_EXTRACT_ENV = "BABELDOC_KEEP_GLOSSARIES_WITH_AUTO_EXTRACT"
 
 
 def _resolve_min_font_scale(value: float | None) -> float:
@@ -273,6 +274,7 @@ class TranslationConfig:
         expand_before_shrink: bool | None = None,
         merge_cell_lines: bool | None = None,
         glossary_ignore_whitespace: bool | None = None,
+        keep_glossaries_with_auto_extract: bool | None = None,
     ):
         if type(disable_parser_resource_limits) is not bool:
             raise TypeError("disable_parser_resource_limits must be a bool")
@@ -453,6 +455,12 @@ class TranslationConfig:
         # words split across lines ("Star t Dat e" for "Start Date").
         self.glossary_ignore_whitespace = _resolve_bool_option(
             glossary_ignore_whitespace, GLOSSARY_IGNORE_WHITESPACE_ENV
+        )
+        # Translation: with automatic term extraction on, upstream translates
+        # with only the auto-extracted glossary. When set, user glossaries
+        # stay in effect and win over auto-extracted terms with the same source.
+        self.keep_glossaries_with_auto_extract = _resolve_bool_option(
+            keep_glossaries_with_auto_extract, KEEP_GLOSSARIES_WITH_AUTO_EXTRACT_ENV
         )
 
         self.metadata_extra_data = metadata_extra_data

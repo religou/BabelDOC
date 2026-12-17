@@ -2,20 +2,42 @@ use babeldoc_p2_stages::runtime::shared_context::{SharedContextRoot, TitleContex
 use babeldoc_p2_stages::translation::glossary::{Glossary, GlossaryEntry};
 use pyo3::prelude::*;
 
+fn config_flag(config: &Bound<'_, PyAny>, name: &str) -> bool {
+    config
+        .getattr(name)
+        .and_then(|value| value.extract::<bool>())
+        .unwrap_or(false)
+}
+
 /// Applies `TranslationConfig.glossary_ignore_whitespace` (false when the
 /// attribute is missing) to glossaries about to be matched against text.
 pub fn glossaries_ignoring_whitespace(
     config: &Bound<'_, PyAny>,
     glossaries: Vec<Glossary>,
 ) -> Vec<Glossary> {
-    let enabled = config
-        .getattr("glossary_ignore_whitespace")
-        .and_then(|value| value.extract::<bool>())
-        .unwrap_or(false);
+    let enabled = config_flag(config, "glossary_ignore_whitespace");
     glossaries
         .into_iter()
         .map(|glossary| glossary.with_ignore_whitespace(enabled))
         .collect()
+}
+
+/// Glossaries for the translation stages. Upstream translates with only the
+/// auto-extracted glossary when automatic extraction is on, so user
+/// glossaries stop applying. With `TranslationConfig.keep_glossaries_with_auto_extract`
+/// user glossaries stay in effect and win over auto-extracted terms with the
+/// same source (`SharedContextRoot::get_glossaries_user_first`).
+pub fn translation_glossaries(
+    config: &Bound<'_, PyAny>,
+    root: &SharedContextRoot,
+    auto_extract: bool,
+) -> Vec<Glossary> {
+    let glossaries = if config_flag(config, "keep_glossaries_with_auto_extract") {
+        root.get_glossaries_user_first()
+    } else {
+        root.get_glossaries_for_translation(auto_extract)
+    };
+    glossaries_ignoring_whitespace(config, glossaries)
 }
 
 #[pyclass(name = "SharedContextCrossSplitPart")]

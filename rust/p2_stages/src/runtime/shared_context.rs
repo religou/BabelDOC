@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use crate::translation::glossary::{Glossary, finalize_terms, normalize_source};
+use crate::translation::glossary::{Glossary, GlossaryEntry, finalize_terms, normalize_source};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TitleContextSnapshot {
@@ -152,6 +152,33 @@ impl SharedContextRoot {
         let mut result = state.user_glossaries.clone();
         if let Some(glossary) = &state.auto_extracted_glossary {
             result.push(glossary.clone());
+        }
+        result
+    }
+
+    /// User glossaries followed by the auto-extracted glossary without the
+    /// entries whose normalized source is already in a user glossary, so user
+    /// terms win and no source gets two translations in the prompt. Used
+    /// instead of `get_glossaries_for_translation` when
+    /// `keep_glossaries_with_auto_extract` is on.
+    pub fn get_glossaries_user_first(&self) -> Vec<Glossary> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut result = state.user_glossaries.clone();
+        if let Some(auto) = &state.auto_extracted_glossary {
+            let entries: Vec<GlossaryEntry> = auto
+                .entries
+                .iter()
+                .filter(|entry| !state.norm_terms.contains(&normalize_source(&entry.source)))
+                .cloned()
+                .collect();
+            if !entries.is_empty() {
+                if let Ok(glossary) = Glossary::new(auto.name.clone(), entries) {
+                    result.push(glossary);
+                }
+            }
         }
         result
     }
