@@ -1033,6 +1033,150 @@ fn horizontal_edges(page: &Page, v: &View<'_>) -> Result<Vec<(f64, f64, f64)>, S
     Ok(edges)
 }
 
+/// Largest horizontal gap between two fragments of one text row.
+const CELL_ROW_MAX_GAP_EM: f64 = 1.;
+/// Largest horizontal overlap between two fragments of one text row.
+const CELL_ROW_MAX_OVERLAP_EM: f64 = 0.5;
+/// Smallest vertical overlap of two fragments' font boxes, relative to the
+/// lower of the two heights, for them to count as one text row.
+const CELL_ROW_MIN_OVERLAP: f64 = 0.8;
+
+/// Edges `(y, y2, x)` of page lines and rectangles that can separate side by
+/// side fragments: column borders and cell frames.
+fn vertical_edges(page: &Page, v: &View<'_>) -> Result<Vec<(f64, f64, f64)>, StageError> {
+    let mut shapes = vec![];
+    for c in page.pdf_curve_iter(v)? {
+        if let Some(b) = c?.r#box(v)? {
+            shapes.push(box_read(&b, v)?);
+        }
+    }
+    for r in page.pdf_rectangle_iter(v)? {
+        let r = r?;
+        if r.debug_info(v)?.unwrap_or(false) {
+            continue;
+        }
+        if let Some(b) = r.r#box(v)? {
+            shapes.push(box_read(&b, v)?);
+        }
+    }
+    let mut edges = vec![];
+    for s in shapes {
+        let (Some(x), Some(y), Some(x2), Some(y2)) = (s.x, s.y, s.x2, s.y2) else {
+            continue;
+        };
+        if y2 - y < CELL_MIN_EDGE_SPAN {
+            continue;
+        }
+        edges.push((y, y2, x));
+        edges.push((y, y2, x2));
+    }
+    Ok(edges)
+}
+
+/// Whether `right` continues the text row of `left` in the same cell.
+fn continues_row(left: &CellLine, right: &CellLine, edges: &[(f64, f64, f64)]) -> bool {
+    let (_, ay, ax2, ay2) = left.b;
+    let (bx, by, bx2, by2) = right.b;
+    let size = left.size;
+    if left.xobj != right.xobj || (left.size - right.size).abs() > CELL_MAX_SIZE_DIFF * size {
+        return false;
+    }
+    let overlap = ay2.min(by2) - ay.max(by);
+    if overlap < CELL_ROW_MIN_OVERLAP * (ay2 - ay).min(by2 - by) {
+        return false;
+    }
+    let gap = bx - ax2;
+    if gap > CELL_ROW_MAX_GAP_EM * size || gap < -CELL_ROW_MAX_OVERLAP_EM * size || bx2 <= ax2 {
+        return false;
+    }
+    // A column border between the two fragments means different cells.
+    let (low, high) = (ay.max(by), ay2.min(by2));
+    !edges
+        .iter()
+        .any(|&(y, y2, x)| y < high && y2 > low && x > ax2 - 0.5 && x < bx + 0.5)
+}
+
+/// Joins `fallback_line` paragraphs that are pieces of one text row. The
+/// layout parser clusters characters into lines by their visible boxes, so a
+/// short, low glyph such as a comma can fall out of its line: "al," wraps as
+/// "al" plus a separate ",", and in "al, Not" the ", Not" can split off.
+/// Font boxes have the same height across a line, so pieces whose font boxes
+/// share a row, sit side by side with a small gap and have no column border
+/// between them are joined left to right before stacked lines are merged.
+/// Without this the piece is translated on its own and drawn over the cell's
+/// translation, and the cell loses its words ("Abnormal, Not Clinically
+/// Significant" became "Abnormal Clinically Significant").
+fn join_row_fragments(page: &Page, v: &mut View<'_>) -> Result<(), StageError> {
+    let initial = page.pdf_paragraph_iter(v)?.collect::<Result<Vec<_>, _>>()?;
+    let paragraphs = initial
+        .iter()
+        .map(|p| p.retain(v))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut lines = vec![];
+    let mut line_of = vec![None; paragraphs.len()];
+    for (index, p) in paragraphs.iter().enumerate() {
+        if let Some(line) = cell_line(p, v)? {
+            line_of[index] = Some(lines.len());
+            lines.push(line);
+        }
+    }
+    if lines.len() < 2 {
+        return Ok(());
+    }
+    let edges = vertical_edges(page, v)?;
+    // Left to right; each fragment takes the closest free fragment on its left.
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by(|&a, &b| lines[a].b.0.total_cmp(&lines[b].b.0));
+    let mut next = vec![None; lines.len()];
+    let mut has_previous = vec![false; lines.len()];
+    for &b in &order {
+        let mut best: Option<(usize, f64)> = None;
+        for &a in &order {
+            if a == b || next[a].is_some() || !continues_row(&lines[a], &lines[b], &edges) {
+                continue;
+            }
+            let gap = (lines[b].b.0 - lines[a].b.2).abs();
+            if best.is_none_or(|(_, g)| gap < g) {
+                best = Some((a, gap));
+            }
+        }
+        if let Some((a, _)) = best {
+            next[a] = Some(b);
+            has_previous[b] = true;
+        }
+    }
+    let mut merged_away = vec![false; lines.len()];
+    for head in 0..lines.len() {
+        if has_previous[head] || next[head].is_none() {
+            continue;
+        }
+        let target = &lines[head].paragraph;
+        let mut member = next[head];
+        while let Some(m) = member {
+            let source = &lines[m].paragraph;
+            for child_index in 0..source.pdf_paragraph_composition_len(v)? {
+                let value = source.pdf_paragraph_composition_at(v, child_index)?.share(v)?;
+                target.push_pdf_paragraph_composition(v, value)?;
+            }
+            merged_away[m] = true;
+            member = next[m];
+        }
+        update(target, v, false)?;
+    }
+    if !merged_away.contains(&true) {
+        return Ok(());
+    }
+    let mut kept = vec![];
+    for (index, p) in paragraphs.iter().enumerate() {
+        if line_of[index].is_some_and(|line| merged_away[line]) {
+            continue;
+        }
+        kept.push(p.share(v)?);
+    }
+    page.set_pdf_paragraph(v, kept)?;
+    Ok(())
+}
+
 /// Whether `lower` continues the text of `upper` inside the same cell.
 fn continues_cell(upper: &CellLine, lower: &CellLine, edges: &[(f64, f64, f64)]) -> bool {
     let (ax, ay, ax2, ay2) = upper.b;
@@ -1076,6 +1220,7 @@ fn continues_cell(upper: &CellLine, lower: &CellLine, edges: &[(f64, f64, f64)])
 /// start a new list option. Merged paragraphs keep the first line's layout
 /// and are returned so `space_line_joints` can run on them later.
 fn merge_cell_lines(page: &Page, v: &mut View<'_>) -> Result<Vec<P>, StageError> {
+    join_row_fragments(page, v)?;
     let initial = page.pdf_paragraph_iter(v)?.collect::<Result<Vec<_>, _>>()?;
     let paragraphs = initial
         .iter()
